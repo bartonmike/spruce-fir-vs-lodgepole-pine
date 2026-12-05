@@ -1,0 +1,773 @@
+---
+title: "What Separates Spruce/Fir from Lodgepole Pine?"
+subtitle: "Explaining and Predicting Forest Cover Type in the Roosevelt National Forest"
+author: "Mike Barton"
+date: today
+format: pdf
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+# Setup: libraries and download data
+library(tidyverse)
+library(magrittr)
+library(MASS)
+library(tree)
+library(pROC)
+library(knitr)
+library(kableExtra)
+
+# Took way too long to figure out that select was getting replaced
+select <- dplyr::select
+
+# Download and unzip from https://archive.ics.uci.edu/dataset/31/covertype
+### Note to automate the download if not file not present.
+forest_cover <- read.csv('covtype.csv')
+```
+
+```{r}
+#| label: data-prep
+#| include: false
+
+# Prepping the data
+forest_cover$spruce_fir_cover <- ifelse(forest_cover$Cover_Type == 1, 1, 0)
+
+forest_cover$spruce_fir_lodge_pine_cover <- ifelse(forest_cover$Cover_Type == 1, 1,
+                                                   ifelse(forest_cover$Cover_Type == 2, 0,
+                                                          -1))
+
+# Collapse the 4 wilderness columns into 1 variable (1-4) ----------------
+forest_cover$Wilderness_Area <- ifelse(forest_cover$Wilderness_Area1 == 1, 1,
+                                       ifelse(forest_cover$Wilderness_Area2 == 1, 2,
+                                              ifelse(forest_cover$Wilderness_Area3 == 1, 3,
+                                                     ifelse(forest_cover$Wilderness_Area4 == 1, 4,
+                                                            -1))))
+
+# Collapse the 40 soil columns into 1 variable (1-40) --------------------
+soil_columns <- forest_cover[, paste0("Soil_Type", 1:40)]
+forest_cover$Soil_Type <- max.col(soil_columns, ties.method = "first")
+
+# Data integrity check, after the above transformations
+check_no_wilderness <- nrow(forest_cover[forest_cover$Wilderness_Area == -1, ])
+check_multi_wilderness <- nrow(forest_cover[forest_cover$Wilderness_Area1 +
+                                              forest_cover$Wilderness_Area2 +
+                                              forest_cover$Wilderness_Area3 +
+                                              forest_cover$Wilderness_Area4 > 1, ])
+forest_cover$has_multiple_soil_types <- rowSums(forest_cover[paste0("Soil_Type", 1:40)]) > 1
+check_multi_soil <- sum(forest_cover$has_multiple_soil_types)
+stopifnot(check_no_wilderness == 0, check_multi_wilderness == 0,
+          check_multi_soil == 0)
+
+# Make our data bit more readable
+cover_labels <- c("Spruce/Fir", "Lodgepole Pine", "Ponderosa Pine",
+                  "Cottonwood/Willow", "Aspen", "Douglas-fir", "Krummholz")
+wilderness_labels <- c("Rawah", "Neota", "Comanche Peak", "Cache la Poudre")
+
+forest_cover$Cover_Name <- factor(cover_labels[forest_cover$Cover_Type],
+                                  levels = cover_labels)
+forest_cover$Wilderness_Name <- factor(wilderness_labels[forest_cover$Wilderness_Area],
+                                       levels = wilderness_labels)
+
+# Reduce the data down to Spruce/Fir and Lodgepole
+forest_cover_reduced <- forest_cover[forest_cover$spruce_fir_lodge_pine_cover != -1, ]
+forest_cover_reduced$Cover_Name <- droplevels(forest_cover_reduced$Cover_Name)
+
+# Because aspect is a bit misleading, covert it to northness and eastness
+forest_cover_reduced$northness <- cos(forest_cover_reduced$Aspect * pi / 180)
+forest_cover_reduced$eastness  <- sin(forest_cover_reduced$Aspect * pi / 180)
+
+# By re-scaling these variables, we can give better interpretations
+forest_cover_reduced$Elevation_100m   <- forest_cover_reduced$Elevation / 100
+forest_cover_reduced$Slope_10deg      <- forest_cover_reduced$Slope / 10
+forest_cover_reduced$Horiz_Water_100m <- forest_cover_reduced$Horizontal_Distance_To_Hydrology / 100
+forest_cover_reduced$Vert_Water_10m   <- forest_cover_reduced$Vertical_Distance_To_Hydrology / 10
+forest_cover_reduced$Road_km          <- forest_cover_reduced$Horizontal_Distance_To_Roadways / 1000
+
+# Soil type is a category, not a number, so treat it as a factor.
+# The tree package allows at most 32 levels in a factor, so keep the
+# 31 most common soil types and group the rarest ones as "Other".
+forest_cover_reduced$Soil_Factor <- fct_lump_n(factor(forest_cover_reduced$Soil_Type),
+                                               n = 31, other_level = "Other",
+                                               ties.method = "first")
+n_soil_levels <- nlevels(factor(forest_cover_reduced$Soil_Type))
+n_soil_other  <- sum(forest_cover_reduced$Soil_Factor == "Other")
+
+# Genereate counts for the report
+n_all     <- nrow(forest_cover)
+n_reduced <- nrow(forest_cover_reduced)
+n_cache   <- sum(forest_cover_reduced$Wilderness_Area == 4)
+```
+
+```{r}
+#| label: part1-models
+#| include: false
+
+# Question 1: Which features explain Spruce/Fir vs Lodgepole Pine?
+
+forest_cover_part1 <- forest_cover_reduced[forest_cover_reduced$Wilderness_Area != 4, ]
+forest_cover_part1$Wilderness_Name <- droplevels(forest_cover_part1$Wilderness_Name)
+
+set.seed(2024)
+sampled_data <- forest_cover_part1[sample(nrow(forest_cover_part1), 10000), ]
+
+# Model 1
+model_part1_initial <- glm(factor(spruce_fir_lodge_pine_cover) ~ Elevation_100m +
+                             Slope_10deg + northness + eastness +
+                             Horiz_Water_100m + Vert_Water_10m + Road_km,
+                           data = sampled_data, family = "binomial")
+
+# Model 2
+model_part1_hillshade <- glm(factor(spruce_fir_lodge_pine_cover) ~ Elevation_100m +
+                               Slope_10deg + northness + eastness +
+                               Horiz_Water_100m + Vert_Water_10m + Road_km +
+                               Hillshade_9am + Hillshade_Noon + Hillshade_3pm,
+                             data = sampled_data, family = "binomial")
+
+# Model 3
+model_part1_final <- glm(factor(spruce_fir_lodge_pine_cover) ~ Elevation_100m +
+                           Slope_10deg + northness + eastness +
+                           Horiz_Water_100m + Vert_Water_10m + Road_km +
+                           Wilderness_Name,
+                         data = sampled_data, family = "binomial")
+
+# Model Comparison
+lrt_hillshade  <- anova(model_part1_initial, model_part1_hillshade, test = "LRT")
+lrt_wilderness <- anova(model_part1_initial, model_part1_final, test = "LRT")
+
+model_comparison <- data.frame(
+  Model = c("Model 1: terrain", "Model 2: terrain + hillshade",
+            "Model 3: terrain + wilderness area"),
+  Parameters = c(length(coef(model_part1_initial)),
+                 length(coef(model_part1_hillshade)),
+                 length(coef(model_part1_final))),
+  Deviance = c(deviance(model_part1_initial), deviance(model_part1_hillshade),
+               deviance(model_part1_final)),
+  AIC = c(AIC(model_part1_initial), AIC(model_part1_hillshade),
+          AIC(model_part1_final)),
+  LRT_p = c("--",
+            ifelse(lrt_hillshade$`Pr(>Chi)`[2] < 0.001, "< 0.001",
+                   sprintf("%.3f", lrt_hillshade$`Pr(>Chi)`[2])),
+            ifelse(lrt_wilderness$`Pr(>Chi)`[2] < 0.001, "< 0.001",
+                   sprintf("%.3f", lrt_wilderness$`Pr(>Chi)`[2])))
+)
+
+hillshade_cor <- cor(sampled_data[, c("Slope_10deg", "northness", "eastness",
+                                      "Hillshade_9am", "Hillshade_Noon",
+                                      "Hillshade_3pm")])
+max_hillshade_cor <- max(abs(hillshade_cor[1:3, 4:6]))
+
+# Create odds ratios
+odds_ratios <- exp(coef(model_part1_final))
+odds_ci     <- exp(confint(model_part1_final))
+drop_tests  <- drop1(model_part1_final, test = "LRT")
+
+predictor_labels <- c(
+  Elevation_100m   = "Elevation (+100 m)",
+  Slope_10deg      = "Slope (+10 degrees)",
+  northness        = "Northness (+1)",
+  eastness         = "Eastness (+1)",
+  Horiz_Water_100m = "Horiz. distance to water (+100 m)",
+  Vert_Water_10m   = "Vert. distance to water (+10 m)",
+  Road_km          = "Distance to roadway (+1 km)",
+  Wilderness_NameNeota           = "Neota (vs Rawah)",
+  `Wilderness_NameComanche Peak` = "Comanche Peak (vs Rawah)"
+)
+
+or_table <- data.frame(term = names(odds_ratios)[-1],
+                       OR   = odds_ratios[-1],
+                       lo   = odds_ci[-1, 1],
+                       hi   = odds_ci[-1, 2])
+or_table$Predictor <- factor(predictor_labels[or_table$term],
+                             levels = rev(predictor_labels))
+# p-value for each term from drop1 (wilderness area is one 2-df test)
+term_p <- drop_tests$`Pr(>Chi)`[-1]
+names(term_p) <- rownames(drop_tests)[-1]
+or_table$p <- term_p[ifelse(grepl("^Wilderness", or_table$term),
+                            "Wilderness_Name", or_table$term)]
+
+# Check the fit with binned residuals
+resid_vars <- c(
+  fitted           = "Fitted probability",
+  Elevation_100m   = "Elevation (100 m)",
+  northness        = "Northness",
+  Horiz_Water_100m = "Horiz. dist. to water (100 m)",
+  Slope_10deg      = "Slope (10 degrees)",
+  Road_km          = "Distance to roadway (km)"
+)
+
+binned_resids <- sampled_data %>%
+  mutate(fitted = fitted(model_part1_final),
+         p      = fitted,
+         resid  = spruce_fir_lodge_pine_cover - fitted) %>%
+  select(p, resid, all_of(names(resid_vars))) %>%
+  pivot_longer(-c(p, resid), names_to = "variable", values_to = "x") %>%
+  group_by(variable) %>%
+  mutate(bin = ntile(x, 40)) %>%
+  #mutate(bin = ntile(x, 80)) %>%
+  #mutate(bin = row_number()) %>%
+  group_by(variable, bin) %>%
+  summarise(x     = mean(x),
+            resid = mean(resid),
+            bound = 2 * sqrt(mean(p * (1 - p)) / n()),
+            .groups = "drop") %>%
+  mutate(variable = factor(resid_vars[variable], levels = resid_vars))
+
+```
+
+```{r}
+#| label: part2-split
+#| include: false
+
+# Question 2
+
+# Split the data into training and test
+set.seed(2024)
+
+forest_cover_reduced_rand <- forest_cover_reduced[sample(nrow(forest_cover_reduced)), ]
+
+n <- dim(forest_cover_reduced_rand)[1]
+r <- round(n * .75)
+
+idx  <- 1:n
+nidx <- sample(idx, r, replace = FALSE)
+
+# training data
+forest_cover75 <- forest_cover_reduced_rand[nidx, ]
+
+# testing data
+forest_cover25 <- forest_cover_reduced_rand[-nidx, ]
+```
+
+```{r}
+#| label: part2-trees
+#| include: false
+
+# Create the tree models
+part2_formula <- factor(spruce_fir_lodge_pine_cover) ~ Elevation + Aspect + Slope +
+  Horizontal_Distance_To_Hydrology + Vertical_Distance_To_Hydrology +
+  Horizontal_Distance_To_Roadways + Horizontal_Distance_To_Fire_Points +
+  Hillshade_9am + Hillshade_Noon + Hillshade_3pm + factor(Wilderness_Area) +
+  Soil_Factor
+
+# Initial tree with default settings
+part2_tree_init <- tree(part2_formula, data = forest_cover75)
+
+# Lower tolerance  with mindev = 0.005
+part2_tree <- tree(part2_formula, data = forest_cover75,
+                   control = tree.control(nobs = nrow(forest_cover75), mindev = 0.005))
+
+# Trying one with even lower tolerance, mindev = 0.001
+part2_tree_complex <- tree(part2_formula, data = forest_cover75,
+                           control = tree.control(nobs = nrow(forest_cover75), mindev = 0.001))
+
+# Create a comparison model using the same variables
+model_part2 <- glm(factor(spruce_fir_lodge_pine_cover) ~ Elevation +
+                     Horizontal_Distance_To_Roadways + factor(Soil_Type),
+                   data = forest_cover75, family = "binomial")
+```
+
+```{r}
+#| label: part2-evaluate
+#| include: false
+
+# Calculate the error rates
+prob_spruce_fir <- function(model, data) {
+  if (inherits(model, "tree")) predict(model, data)[, "1"]
+  else predict(model, data, type = "response")
+}
+# Figure out miscalculation rates
+error_rate <- function(model, data) {
+  predictions <- ifelse(prob_spruce_fir(model, data) > 0.5, 1, 0)
+  sum(predictions != data$spruce_fir_lodge_pine_cover) / length(predictions)
+}
+
+part2_models <- list(
+  "Initial tree"              = part2_tree_init,
+  "Tree, mindev = 0.005"      = part2_tree,
+  "Tree, mindev = 0.001"      = part2_tree_complex,
+  "Logistic regression (GLM)" = model_part2
+)
+
+part2_results <- data.frame(
+  Model = names(part2_models),
+  Size  = c(paste(summary(part2_tree_init)$size, "leaves"),
+            paste(summary(part2_tree)$size, "leaves"),
+            paste(summary(part2_tree_complex)$size, "leaves"),
+            paste(length(coef(model_part2)), "coefficients")),
+  Train = sapply(part2_models, error_rate, data = forest_cover75),
+  Test  = sapply(part2_models, error_rate, data = forest_cover25),
+  AUC   = sapply(part2_models, function(m)
+    as.numeric(auc(forest_cover25$spruce_fir_lodge_pine_cover,
+                   prob_spruce_fir(m, forest_cover25), quiet = TRUE)))
+)
+
+# Baseline, always guess the more common cover type (Lodgepole Pine)
+baseline_error <- mean(forest_cover25$spruce_fir_lodge_pine_cover == 1)
+
+# Values used in the text
+test_err  <- setNames(part2_results$Test,  part2_results$Model)
+train_err <- setNames(part2_results$Train, part2_results$Model)
+max_gap   <- max(abs(part2_results$Train - part2_results$Test))
+init_vars <- as.character(summary(part2_tree_init)$used)
+```
+
+```{r}
+#| label: part2-predict
+#| include: false
+
+# Time to make some predictions with the models
+common_soil <- as.numeric(names(which.max(table(forest_cover75$Soil_Type))))
+
+new_forest_data <- data.frame(
+  Elevation = c(2800, 3000, 3200),
+  Horizontal_Distance_To_Roadways = median(forest_cover75$Horizontal_Distance_To_Roadways),
+  Soil_Type = common_soil
+)
+
+new_forest_pred <- data.frame(
+  Elevation = new_forest_data$Elevation,
+  GLM = predict(model_part2, newdata = new_forest_data, type = "response")
+)
+```
+
+```{r}
+#| label: text-values
+#| include: false
+
+# Every number quoted in the text is computed here, so the text
+# stays in step with the data and the models when anything changes.
+
+# Formatting helpers
+pct <- function(x, digits = 1) paste0(formatC(100 * x, format = "f", digits = digits), "%")
+num <- function(x) format(x, big.mark = ",", scientific = FALSE, trim = TRUE)
+dec <- function(x, digits = 2) formatC(x, format = "f", digits = digits)
+count_word <- function(n) {
+  words <- c("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
+  if (n >= 1 && n <= 10) words[n] else as.character(n)
+}
+list_words <- function(v) {
+  if (length(v) <= 2) paste(v, collapse = " and ")
+  else paste0(paste(v[-length(v)], collapse = ", "), ", and ", v[length(v)])
+}
+
+# Odds ratios: the estimate, and the estimate with its 95% CI
+or_row <- function(term) or_table[or_table$term == term, ]
+or_est <- function(term, digits = 2) dec(or_row(term)$OR, digits)
+or_ci  <- function(term, digits = 2) {
+  r <- or_row(term)
+  paste0(dec(r$OR, digits), " (95% CI ", dec(r$lo, digits), " to ", dec(r$hi, digits), ")")
+}
+# How a wilderness area compares with Rawah, judged by whether its CI includes 1
+vs_rawah <- function(term) {
+  r <- or_row(term)
+  size <- function(or) if (or < 2/3 || or > 1.5) "clearly" else "slightly"
+  if (r$hi < 1) paste(size(r$OR), "lower than") else if (r$lo > 1) paste(size(r$OR), "higher than") else "not clearly different from"
+}
+all_significant <- all(or_table$p < 0.05)
+south_to_north <- or_row("northness")$OR^2
+
+# Data counts
+pct_two_types   <- n_reduced / n_all
+pct_other_types <- 1 - pct_two_types
+n_sample <- nrow(sampled_data)
+n_train  <- nrow(forest_cover75)
+n_test   <- nrow(forest_cover25)
+
+# Question 1 checks
+pct_inside <- mean(abs(binned_resids$resid) <= binned_resids$bound)
+n_bins     <- max(binned_resids$bin)
+bin_size   <- round(n_sample / n_bins)
+vif_hill   <- car::vif(model_part1_hillshade)
+vif_hill_range  <- range(vif_hill[c("Hillshade_9am", "Hillshade_Noon", "Hillshade_3pm")])
+vif_hill_r2_min <- 1 - 1 / vif_hill_range[1]   # share of each hillshade value the other predictors explain
+
+# Question 2 results
+nice_vars <- c(Elevation = "Elevation", Aspect = "Aspect", Slope = "Slope",
+               Soil_Factor = "Soil Type", Soil_Type = "Soil Type",
+               Horizontal_Distance_To_Hydrology = "Horizontal Distance To Hydrology",
+               Vertical_Distance_To_Hydrology = "Vertical Distance To Hydrology",
+               Horizontal_Distance_To_Roadways = "Horizontal Distance To Roadways",
+               Horizontal_Distance_To_Fire_Points = "Horizontal Distance To Fire Points",
+               Hillshade_9am = "Hillshade 9am", Hillshade_Noon = "Hillshade Noon",
+               Hillshade_3pm = "Hillshade 3pm", `factor(Wilderness_Area)` = "Wilderness Area")
+tree_vars <- function(m) {
+  v <- as.character(summary(m)$used)
+  unname(ifelse(v %in% names(nice_vars), nice_vars[v], v))
+}
+leaves   <- function(m) summary(m)$size
+vars_were <- function(m) {
+  n <- length(tree_vars(m))
+  paste(count_word(n), if (n == 1) "variable was" else "variables were")
+}
+err_init <- test_err[["Initial tree"]]
+err_mid  <- test_err[["Tree, mindev = 0.005"]]
+err_big  <- test_err[["Tree, mindev = 0.001"]]
+err_glm  <- test_err[["Logistic regression (GLM)"]]
+glm_vs_tree <- if (abs(err_glm - err_mid) < 0.005) "about the same" else if (err_glm < err_mid) "slightly lower" else "slightly higher"
+first_split_var   <- as.character(part2_tree$frame$var[1])
+first_split_value <- as.numeric(sub("<", "", part2_tree$frame$splits[1, "cutleft"]))
+acc <- function(err) paste0(round(100 * (1 - err)), "%")
+```
+
+# Summary 
+
+Forest protection and management has been, and continues to be, an important aspect of forestry practices. This is especially true as climate change becomes an ever-increasing issue and changes the methods we need to follow to prevent wildfire. We recognize that different tree species, or cover types, may require different attention and actions in this regard, so this report aims to answer two questions connected to the topic. First, we wanted to know whether geographical and hydrological features play a part in whether an area's cover ends up being one of the two main cover types in our wilderness areas, Spruce/Fir or Lodgepole Pine. Second, we aimed to create a way to accurately determine whether an area's cover type will be Spruce/Fir or Lodgepole Pine, based on a few measured values within that area.
+
+We found that these features do play a part, and that elevation plays by far the largest role: each additional 100 meters of elevation multiplies the odds of an area being Spruce/Fir by about `r or_est("Elevation_100m", 1)` (95% confidence interval `r dec(or_row("Elevation_100m")$lo)` to `r dec(or_row("Elevation_100m")$hi)`). The direction a slope faces and how close an area is to water also matter. North-facing areas, and areas closer to water, are more likely to be Spruce/Fir, while slope and distance to roadways have only small effects. We were also able to build a model that determines cover type well. Simply guessing the more common cover type would be wrong `r pct(baseline_error)` of the time, while our tree model was wrong `r pct(err_mid)` of the time on data it had never seen, and a logistic regression model built from the same variables was wrong `r pct(err_glm)` of the time. Together, these results suggest that a few easy-to-measure values can help forest managers anticipate which cover type an area will contain, and plan their wildfire prevention efforts accordingly.
+
+\newpage
+
+# Introduction
+
+We started our exploration for this project by pulling data that was collected at random from larger USGS and USFS databases. The Covertype data set divides four wilderness areas of the Roosevelt National Forest in northern Colorado (Rawah, Neota, Comanche Peak, and Cache la Poudre) into small sections, each 30 meters by 30 meters, and stores 10 different measured variables for each section: elevation, aspect, slope, horizontal and vertical distance to water, horizontal distance to roadways and to fire ignition points, and three hillshade values for 9am, noon, and 3pm. Soil type is broken out into 40 different types (each a true/false column for that soil type), and wilderness area into 4, making 54 total explanatory variables in the data set. Each section also has a cover type classification (values 1-7, mapped to labels such as Spruce/Fir and Lodgepole Pine).
+
+The data set was quite large, consisting of `r num(n_all)` records, which we worked to reduce in two ways. First, by sub-setting the data to the sections that contain Spruce/Fir or Lodgepole Pine cover types, which allows for a more targeted analysis and still keeps the data set quite large, at `r num(n_reduced)` data points. We were able to determine to subset these 2 cover types by plotting the frequency of all 7 cover types in the larger data set (see @fig-cover): together they make up `r pct(pct_two_types)` of all sections. Second, for our first question, by randomly sampling `r num(n_sample)` of those sections, to be able to better computationally analyze the data.
+
+```{r}
+#| label: fig-cover
+#| echo: false
+#| warning: false
+#| message: false
+#| fig-cap: "Number of sections of each cover type. Spruce/Fir and Lodgepole Pine (colored) make up most of the data set."
+#| fig-height: 2.6
+#| fig-width: 6.5
+
+forest_cover %>%
+  count(Cover_Name) %>%
+  mutate(group = ifelse(Cover_Name %in% c("Spruce/Fir", "Lodgepole Pine"),
+                        as.character(Cover_Name), "Other"),
+         label = paste0(format(n, big.mark = ",", scientific = FALSE), " (",
+                        round(100 * n / sum(n), 1), "%)")) %>%
+  ggplot(aes(x = n, y = fct_reorder(Cover_Name, n), fill = group)) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = label), hjust = -0.05, size = 3) +
+  scale_fill_manual(values = c("Spruce/Fir" = "#1B7837",
+                               "Lodgepole Pine" = "#E08214",
+                               "Other" = "grey65"),
+                    guide = "none") +
+  scale_x_continuous(labels = scales::label_comma(),
+                     expand = expansion(mult = c(0, 0.3))) +
+  labs(x = "Number of 30 m x 30 m sections", y = NULL) +
+  theme_minimal(base_size = 10) +
+  theme(panel.grid.minor = element_blank(),
+        legend.position  = "bottom",
+        strip.text       = element_text(face = "bold"))
+```
+
+This report aims to answer two questions:
+
+1. Do geographical and hydrological features (elevation, slope, aspect, distance to water and roadways, and wilderness area) play a part in whether a section's cover is Spruce/Fir or Lodgepole Pine, and how large are those effects?
+2. Can we accurately determine whether a section's cover type is Spruce/Fir or Lodgepole Pine based on some measured values within that section?
+
+To visualize some of the relationships between the variables, we created exploratory plots of the data before diving into building a model (see @fig-predictors). From these plots, it appears that elevation plays the largest role in determining our 2 major cover types: Lodgepole Pine sits at lower elevations and Spruce/Fir at higher ones. There does not appear to be as large of a difference in slope, or distance to water and roadways, although Spruce/Fir does appear to sit a little closer to water and on more north-facing slopes.
+
+```{r}
+#| label: fig-predictors
+#| echo: false
+#| warning: false
+#| message: false
+#| fig-cap: "Plots of each measured variable for Spruce/Fir and Lodgepole Pine sections."
+#| fig-height: 4.6
+#| fig-width: 7
+
+panel_vars <- c(
+  Elevation = "Elevation (m)",
+  Slope = "Slope (degrees)",
+  northness = "Northness (1 = facing north)",
+  Horizontal_Distance_To_Hydrology = "Horiz. dist. to water (m)",
+  Vertical_Distance_To_Hydrology = "Vert. dist. to water (m)",
+  Horizontal_Distance_To_Roadways = "Dist. to roadway (m)",
+  Horizontal_Distance_To_Fire_Points = "Dist. to fire point (m)",
+  Hillshade_Noon = "Hillshade at noon (0-255)"
+)
+
+forest_cover_reduced %>%
+  select(Cover_Name, all_of(names(panel_vars))) %>%
+  pivot_longer(-Cover_Name, names_to = "variable") %>%
+  mutate(variable = factor(panel_vars[variable], levels = panel_vars)) %>%
+  ggplot(aes(x = value, fill = Cover_Name, colour = Cover_Name)) +
+  geom_density(alpha = 0.35, linewidth = 0.4, adjust = 1.5) +
+  facet_wrap(~ variable, scales = "free", ncol = 4) +
+  scale_fill_manual(values = c("Spruce/Fir" = "#1B7837",
+                               "Lodgepole Pine" = "#E08214"),
+                    name = NULL) +
+  scale_colour_manual(values = c("Spruce/Fir" = "#1B7837",
+                                 "Lodgepole Pine" = "#E08214"),
+                      name = NULL) +
+  labs(x = NULL, y = "Density") +
+  theme_minimal(base_size = 10) +
+  theme(panel.grid.minor = element_blank(),
+        legend.position  = "bottom",
+        strip.text       = element_text(face = "bold"),
+        axis.text.y      = element_blank())
+```
+
+We also created plots separating out the wilderness areas to highlight the differences in the relationship between cover type and elevation (see @fig-wilderness). There is a difference in the cover type per elevation and wilderness area, but each area sits at a different range of elevations. Cache la Poudre, the lowest of the four, has `r num(n_cache)` Lodgepole Pine sections but no Spruce/Fir sections at all, which will mean it needs to be excluded from the modelling section.
+
+```{r}
+#| label: fig-wilderness
+#| echo: false
+#| warning: false
+#| message: false
+#| fig-cap: "Elevation vs cover type, separated out by wilderness area."
+#| fig-height: 4.6
+#| fig-width: 7
+
+wilderness_strip <- forest_cover_reduced %>%
+  group_by(Wilderness_Name) %>%
+  summarise(n = n(), sf = mean(spruce_fir_lodge_pine_cover)) %>%
+  mutate(strip = paste0(Wilderness_Name, "  (",
+                        format(n, big.mark = ",", scientific = FALSE),
+                        " sections, ", round(100 * sf), "% Spruce/Fir)"))
+
+forest_cover_reduced %>%
+  left_join(wilderness_strip, by = "Wilderness_Name") %>%
+  mutate(strip = factor(strip, levels = wilderness_strip$strip)) %>%
+  ggplot(aes(x = Elevation, fill = Cover_Name)) +
+  geom_histogram(binwidth = 25, position = "stack") +
+  facet_wrap(~ strip, ncol = 2, scales = "free_y") +
+  scale_fill_manual(values = c("Spruce/Fir" = "#1B7837",
+                               "Lodgepole Pine" = "#E08214"),
+                    name = NULL) +
+  scale_y_continuous(labels = scales::label_comma()) +
+  labs(x = "Elevation (m)", y = "Number of sections") +
+  theme_minimal(base_size = 10) +
+  theme(panel.grid.minor = element_blank(),
+        legend.position  = "bottom",
+        strip.text       = element_text(face = "bold"))
+```
+
+# Models and Methods
+
+## Data preparation
+
+Before building any models, we combined a few variables within our data set: the 40 soil type columns and the 4 wilderness area columns were each collapsed into a single variable holding their respective numbers (1-40 and 1-4). We checked that every section has exactly one wilderness area and exactly one soil type, so no information was lost in doing this. Soil type is a category rather than a measurement, so the models treat it as a factor. The classification tree software accepts at most 32 categories, so for the trees we kept the 31 most common of the `r n_soil_levels` soil types present and grouped the rest, `r format(n_soil_other, big.mark = ",")` sections in all, as "Other". For the response, Spruce/Fir sections were coded as 1 and Lodgepole Pine sections as 0.
+
+## Question 1: Determining factors that affect major cover types
+
+In order to better allocate resources and determine what type of cover a particular section of wilderness will contain, we want to see if well-known data points for a section are significant contributors to the type of cover that it contains. To answer this we used a binomial logistic regression.
+
+Because our data set is still so big, we pulled a randomized sample of `r num(n_sample)` sections to fit these models. We left Cache la Poudre out of the sample since it has no Spruce/Fir sections. We rescaled some of the variables (elevation, slope, horizontal distance to water, vertical distance to water, and distance to roadways), to make the results easier to interpret and we also split aspect into two parts, northness and eastness because the measurement used (compass degrees) don't translate well to modelling (1 and 359 degrees are very close).
+
+We compared three models, all fit to the same sample:
+
+* **Model 1:** elevation, slope, northness, eastness, horizontal and vertical distance to water, and distance to roadways.
+* **Model 2:** Model 1 plus the three hillshade values.
+* **Model 3:** Model 1 plus wilderness area.
+
+We compared the models using likelihood-ratio tests and AIC. Logistic regression assumes that sections are independent, that each variable has a straight-line relationship with the log-odds, and that the variables are not too closely related to each other. The hillshade values break that last assumption, since they are calculated from slope and aspect (correlation up to `r dec(max_hillshade_cor)`). To check the fit of the final model, we used binned residual plots. Because each section is either Spruce/Fir or not, individual residuals are hard to read, so we grouped sections into `r n_bins` bins of about `r bin_size` sections with similar values and averaged the residuals in each bin. If the model fits well, these averages should sit close to zero, with about 95% of them inside a band of plus or minus two standard errors. Plotting them against each continuous predictor also checks the straight-line assumption, since a curve in the residuals would show a relationship the model is missing. Finally, because a sample this large makes almost any variable statistically significant, we report 95% confidence intervals to show how large each effect actually is.
+
+## Question 2: Creating a binomial classifier to determine cover type
+
+Our next task was to build a model to classify whether a section's cover type would be Spruce/Fir or Lodgepole Pine, based off of some data points that are relatively easy to determine. Training a classifier requires splitting the data into a training set (75%, `r num(n_train)` sections) and a test set (25%, `r num(n_test)` sections), so that we have a data set that is independent of the data our classifier was trained on. This gives better feedback on the accuracy of the trained model.
+
+We first fit a classification tree using all of the measured variables, wilderness area, and soil type. By looking into and tuning , we found that we could give the tree a lower tolerance (mindev), which lets it keep splitting and gives it a chance to better train on the data. We fit trees with the default tolerance, a tolerance of 0.005, and a tolerance of 0.001. We then fit a logistic regression model (GLM) using the variables that the tree used. For each model we calculated the error rate on the training and the test data, so we can see whether a model is over fitting. We also calculated the area under the ROC curve (AUC), which measures how well each model separates the two cover types at every possible cut-off, not just 0.5.
+
+# Results
+
+## Question 1: Determining factors that affect major cover types
+
+For question 1, both additions to Model 1 improve the fit (@tbl-models). Adding hillshade (Model 2) lowers the AIC, but since hillshade is calculated from slope and aspect, it mostly repeats information that is already in the model and makes the other coefficients harder to interpret. Variance inflation factors confirm this: in Model 2 the hillshade values have VIFs of `r round(vif_hill_range[1])` to `r round(vif_hill_range[2])`, far above the usual threshold of 5 to 10, meaning over `r floor(100 * vif_hill_r2_min)`% of each is explained by the other predictors. Adding wilderness area (Model 3) gives the lowest AIC, so we chose Model 3 as our final model. The binned residual plots for Model 3 (@fig-resid) show `r pct(pct_inside, 0)` of the bins inside the plus or minus two standard error bands, compared with the roughly 95% we would expect from a well-fitting model.
+
+The plots for northness and slope show no pattern, but the residuals for horizontal distance to water, distance to roadway, and to a lesser extent elevation follow a curve, with several bins outside the bands. This indicates that the effects of these variables are not quite straight-line on the log-odds scale: for example, the model under-predicts Spruce/Fir for sections right next to water and over-predicts it for sections about 150 to 300 m away. The odds ratios for these variables should be read as average effects across their range.
+
+```{r}
+#| label: tbl-models
+#| echo: false
+#| warning: false
+#| message: false
+#| tbl-cap: !expr paste0("Comparison of the Question 1 models (", format(nrow(sampled_data), big.mark = ","), " sections). A lower AIC is better. The last column tests each model against Model 1.")
+
+model_comparison %>%
+  kable(format = "latex", booktabs = TRUE, linesep = "", digits = 1,
+        col.names = c("Model", "Parameters", "Residual deviance", "AIC",
+                      "LRT vs Model 1 (p)"),
+        format.args = list(big.mark = ",")) %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+```{r}
+#| label: fig-resid
+#| echo: false
+#| warning: false
+#| message: false
+#| fig-cap: "Binned residuals for Model 3. Each point is the average residual for about 250 sections with similar values. Grey lines show plus or minus two standard errors."
+#| fig-height: 4.2
+#| fig-width: 7
+
+ggplot(binned_resids, aes(x = x)) +
+  geom_hline(yintercept = 0, colour = "grey40") +
+  geom_line(aes(y = bound),  colour = "grey60") +
+  geom_line(aes(y = -bound), colour = "grey60") +
+  geom_point(aes(y = resid), colour = "#1B7837", size = 1.4) +
+  facet_wrap(~ variable, scales = "free_x", ncol = 3) +
+  labs(x = NULL, y = "Average residual") +
+  theme_minimal(base_size = 10) +
+  theme(panel.grid.minor = element_blank(),
+        strip.text       = element_text(face = "bold"))
+```
+
+The model results indicate that elevation, northness, and horizontal distance to water are the strongest and most reliable predictors of Spruce/Fir presence (@tbl-or and @fig-or).
+
+* Every additional 100 m of elevation multiplies the odds of Spruce/Fir by `r or_ci("Elevation_100m")`.
+* Moving from an east or west facing slope to a north facing slope multiplies the odds by `r or_ci("northness")`. Going from fully south-facing to fully north-facing multiplies them by about `r dec(south_to_north, 1)`. North-facing slopes are cooler and hold more moisture, which suits Spruce/Fir.
+* Every 100 m farther from water multiplies the odds by `r or_ci("Horiz_Water_100m")`, so areas farther from water are less likely to support Spruce/Fir.
+* Areas farther from roadways are also slightly less likely to be Spruce/Fir (`r or_ci("Road_km")` per km). Slope, eastness, and vertical distance to water have similarly small effects.
+* At the same terrain, Neota's odds of Spruce/Fir are `r vs_rawah("Wilderness_NameNeota")` Rawah's (`r or_ci("Wilderness_NameNeota")`), and Comanche Peak's are `r vs_rawah("Wilderness_NameComanche Peak")` Rawah's (`r or_ci("Wilderness_NameComanche Peak")`).
+
+`r if (all_significant) "All predictors were statistically significant, but the confidence intervals" else "Not every predictor was statistically significant, and the confidence intervals"` help to show that elevation is the stronger predictor.
+
+```{r}
+#| label: tbl-or
+#| echo: false
+#| warning: false
+#| message: false
+#| tbl-cap: "Odds ratios for Spruce/Fir (vs Lodgepole Pine) from model 3, with 95% confidence intervals."
+
+or_table %>%
+  mutate(Predictor = as.character(Predictor),
+         CI = sprintf("%.3f to %.3f", lo, hi),
+         p = ifelse(term == "Wilderness_NameComanche Peak", "",
+                    ifelse(p < 0.001, "< 0.001", sprintf("%.3f", p)))) %>%
+  select(Predictor, `Odds ratio` = OR, `95% CI` = CI, `p-value` = p) %>%
+  kable(format = "latex", booktabs = TRUE, linesep = "", digits = 3,
+        row.names = FALSE) %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+```{r}
+#| label: fig-or
+#| echo: false
+#| warning: false
+#| message: false
+#| fig-cap: "Odds ratios (points) and 95% confidence intervals (bars) from the final model, on a log scale. Values to the right of the line favor Spruce/Fir, values to the left favor Lodgepole Pine."
+#| fig-height: 3.2
+#| fig-width: 6.5
+
+ggplot(or_table, aes(x = OR, y = Predictor)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey40") +
+  geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0.25, colour = "grey30") +
+  geom_point(aes(colour = OR > 1), size = 2.4) +
+  scale_colour_manual(values = c(`TRUE`  = "#1B7837",
+                                 `FALSE` = "#E08214"),
+                      guide = "none") +
+  scale_x_log10() +
+  labs(x = "Odds ratio for Spruce/Fir (log scale)", y = NULL) +
+  theme_minimal(base_size = 10) +
+  theme(panel.grid.minor = element_blank(),
+        legend.position  = "bottom",
+        strip.text       = element_text(face = "bold"))
+```
+
+## Question 2: Creating a binomial classifier to determine cover type
+
+For question 2, after initially creating our tree model from our data, we noticed that only `r vars_were(part2_tree_init)` being used for our classifier, `r list_words(tree_vars(part2_tree_init))`, giving a test error rate of `r pct(err_init)`. Lowering the tolerance to 0.005 let the tree use more variables (`r list_words(tree_vars(part2_tree))`), with `r leaves(part2_tree)` leaves, and the test error rate decreased to `r pct(err_mid)` (@tbl-part2). By further reducing the tolerance to 0.001 we could get a test error rate of `r pct(err_big)`, but that tree has `r leaves(part2_tree_complex)` leaves, so model complexity became a concern as well as over fitting. Every model does far better than simply guessing Lodgepole Pine for every section, which was wrong `r pct(baseline_error)` of the time.
+
+We also checked how these error rates hold up on new data. For every model, the training and test error rates are within `r dec(100 * max_gap, 1)` percentage points of each other, so none of the models are over fitting. With `r num(n_train)` sections to train on, even the largest tree has plenty of data behind each split. The GLM that we fit with the same variables the tree used (`r list_words(tree_vars(part2_tree))`) had a test error rate of `r pct(err_glm)`, `r glm_vs_tree` than the tree's.
+
+```{r}
+#| label: tbl-part2
+#| echo: false
+#| warning: false
+#| message: false
+#| tbl-cap: "Error rates for each classifier on the training (75%) and test (25%) data. AUC is calculated on the test data (0.5 = guessing, 1 = perfect)."
+
+part2_results %>%
+  mutate(Train = paste0(round(100 * Train, 1), "%"),
+         Test  = paste0(round(100 * Test, 1), "%"),
+         AUC = sprintf("%.3f", AUC)) %>%
+  rbind(data.frame(Model = "Baseline: always guess Lodgepole Pine", Size = "--",
+                   Train = "--", Test = paste0(round(100 * baseline_error, 1), "%"), AUC = "0.500")) %>%
+  kable(format = "latex", booktabs = TRUE, linesep = "", row.names = FALSE,
+        col.names = c("Model", "Size", "Training error", "Test error", "AUC")) %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+@fig-tree shows the tree with a tolerance of 0.005. The first split is on `r tolower(nice_vars[first_split_var])` at `r num(first_split_value)` m. Sections below that are mostly Lodgepole Pine, and sections above it are mostly Spruce/Fir, which matches what we found in our first question.
+
+```{r}
+#| label: fig-tree
+#| echo: false
+#| warning: false
+#| message: false
+#| fig-cap: "The classification tree (tolerance of 0.005). At each split, sections that meet the condition go to the left. Each leaf shows the predicted cover type and the share of its sections that are Spruce/Fir (S/F)."
+#| fig-height: 4.8
+#| fig-width: 7.5
+
+# Shorter variable names so the labels fit
+tree_plot <- part2_tree
+short_names <- c(Horizontal_Distance_To_Hydrology = "Horiz. dist. to water",
+                 Horizontal_Distance_To_Roadways = "Dist. to road",
+                 Soil_Type = "Soil type", Soil_Factor = "Soil type",
+                 Hillshade_Noon = "Hillshade noon")
+rename_vars <- function(x) {
+  hit <- x %in% names(short_names)
+  x[hit] <- short_names[x[hit]]
+  x
+}
+levels(tree_plot$frame$var) <- rename_vars(levels(tree_plot$frame$var))
+# The factor levels are looked up by variable name, so rename them too,
+# or the soil type splits print with no soil types listed
+xl <- attr(tree_plot, "xlevels")
+names(xl) <- rename_vars(names(xl))
+attr(tree_plot, "xlevels") <- xl
+
+# Extra bottom margin so the deepest leaf labels are not cut off
+par(mar = c(2.5, 0.5, 0.5, 0.5), xpd = NA)
+plot(tree_plot, type = "uniform", col = "grey50")
+text(tree_plot, pretty = 0, cex = 0.7, label = NULL)   # split labels only
+
+# Coloured leaf labels: predicted cover type + share Spruce/Fir
+leaf  <- tree_plot$frame$var == "<leaf>"
+coord <- tree:::treeco(tree_plot, uniform = TRUE)
+share <- tree_plot$frame$yprob[leaf, "1"]
+pred  <- ifelse(tree_plot$frame$yval[leaf] == "1", "Spruce/Fir", "Lodgepole")
+text(coord$x[leaf], coord$y[leaf] - 0.15,
+     labels = paste0(pred, "\n", round(100 * share), "% S/F"),
+     col = ifelse(pred == "Spruce/Fir", "#1B7837", "#E08214"),
+     cex = 0.7, font = 2, adj = c(0.5, 1))
+```
+
+
+After that, we confirmed that we could generate new data and have the model make predictions on new data points. @tbl-predict shows the GLM's predicted probability of Spruce/Fir for three made-up sections that differ only in elevation. Distance to roadways is set to its typical (median) value, and soil type is set to the most common soil (type `r common_soil`). The probability rises from `r dec(new_forest_pred$GLM[1])` at `r num(new_forest_pred$Elevation[1])` m to `r dec(new_forest_pred$GLM[3])` at `r num(new_forest_pred$Elevation[3])` m.
+
+```{r}
+#| label: tbl-predict
+#| echo: false
+#| warning: false
+#| message: false
+#| tbl-cap: "Predicted probability of Spruce/Fir from the GLM for three new sections that differ only in elevation."
+
+new_forest_pred %>%
+  kable(format = "latex", booktabs = TRUE, linesep = "", digits = 2,
+        row.names = FALSE,
+        col.names = c("Elevation (m)", "Predicted probability of Spruce/Fir")) %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+# Conclusion/Discussion
+
+In this project, we looked at how geographical and hydrological features like elevation and distance to water affect whether a forest area is mostly Spruce/Fir or Lodgepole Pine trees. Our analysis showed that elevation is by far the strongest factor in determining the type of tree cover, with the direction a slope faces and how close an area is to water also playing a part. We built a model that can predict which type of forest cover is likely based on these easy-to-measure features, and it was right about `r acc(err_mid)` of the time, compared to about `r acc(baseline_error)` for guessing. Adding complexity to the decision tree achieved higher accuracy around `r acc(err_big)`, but at the cost of being much harder to read and explain. Overall, our findings suggest that just a few key measurements can help to understand and predict cover type. This information can be useful for managing forests better and planning wildfire prevention, especially as climate change continues to impact these environments.
+
+There are a few limitations to keep in mind when reading this analysis:
+
+* **Neighboring sections are not independent.** Sections next to each other share climate and soil, so the confidence intervals in @tbl-or are probably a little too narrow. Sampling sections that are farther apart, or using a model that accounts for location, would give a more honest picture of the uncertainty.
+* **Cache la Poudre was left out of the first question.** It has no Spruce/Fir at all, which is itself a useful finding, but it means the first model only describes the other three areas.
+* **Only two cover types were considered out of 7.** To keep the classifiers simple, only the two most prevalent cover types were used. The other five cover types make up `r pct(pct_other_types)` of the data. Further exploration might go into a multiple classifier model that predicts all seven cover types.
+* **Some effects are not straight-line.** The residual plots show curved patterns for distance to water, distance to roadway, and elevation. Adding squared terms or splines for these variables could capture these shapes, at the cost of simpler odds-ratio interpretations.
+
+\newpage
+
+## Appendix
+
+```{r appendix-collect, include=FALSE}
+all_chunks <- setdiff(knitr::all_labels(), c("appendix-collect", "appendix"))
+```
+
+```{r appendix, ref.label=all_chunks}
+#| echo: true
+#| eval: false
+
+```
